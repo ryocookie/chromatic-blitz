@@ -1,18 +1,22 @@
-"""Chromatic Blitz solver v5: exact chromatic numbers for a batch of graphs.
+"""Chromatic Blitz solver v10: exact chromatic numbers for a batch of graphs.
 
 Per connected component, cheapest decisive test first: complete and
 complement-structure recognition, a greedy-clique lower bound and a
-clique-seeded DSATUR greedy upper bound settle most components. Hard
-components get an exact clique bound, a second upper-bound pass and
-low-degree peeling, then an exact search chosen by density: DSATUR
-branch and bound for dense components, colour-class (maximal
-independent set) branching for sparse ones. Components are bounded
-cheaply first and solved exactly only while they can still beat the
-best component found so far.
+bit-plane DSATUR greedy upper bound settle most components. Hard
+components get a second upper-bound pass, a clique-seeded exact clique
+bound and low-degree peeling, then an exact descending decision search:
+bit-plane saturation counters with batch-forced propagation test
+k-colourability for k = upper-1, upper-2, ... until one fails.
+Components are bounded cheaply first and solved exactly only while
+they can still beat the best component found so far. Adjacency is kept
+as bitmasks throughout; no neighbour lists are built.
 """
 
 import os
 import sys
+
+BITS = [1 << i for i in range(64)]
+BL = int.bit_length
 
 
 def parse_graphs(data):
@@ -21,25 +25,22 @@ def parse_graphs(data):
         return
     vals = list(map(int, nums))
     pos = 1
+    B = BITS
     for _ in range(vals[0]):
         n = vals[pos]
         m = vals[pos + 1]
         pos += 2
         adj = [0] * n
-        nbrs = [[] for _ in range(n)]
-        apps = [x.append for x in nbrs]
-        end = pos + 2 * m
-        for u, v in zip(vals[pos:end:2], vals[pos + 1:end:2]):
-            if not (adj[u] >> v) & 1:
-                adj[u] |= 1 << v
-                adj[v] |= 1 << u
-                apps[u](v)
-                apps[v](u)
-        pos = end
-        yield n, adj, nbrs
+        it = iter(vals[pos:pos + 2 * m])
+        for u in it:
+            v = next(it)
+            adj[u] |= B[v]
+            adj[v] |= B[u]
+        pos += 2 * m
+        yield n, adj
 
 
-def components(n, adj, nbrs):
+def components(n, adj):
     full = (1 << n) - 1
     unseen = full
     parts = []
@@ -52,39 +53,39 @@ def components(n, adj, nbrs):
             f = frontier
             while f:
                 b = f & -f
-                nxt |= adj[b.bit_length() - 1]
+                nxt |= adj[BL(b) - 1]
                 f ^= b
             frontier = nxt & unseen & ~comp
             comp |= frontier
         unseen &= ~comp
         if comp == full:
-            return [(adj, nbrs)]
+            return [adj]
         verts = []
         c = comp
         while c:
             b = c & -c
-            verts.append(b.bit_length() - 1)
+            verts.append(BL(b) - 1)
             c ^= b
-        index = {v: i for i, v in enumerate(verts)}
+        index = [-1] * n
+        for i, v in enumerate(verts):
+            index[v] = i
         local_adj = []
-        local_nbrs = []
         for v in verts:
             mask = 0
-            lst = []
-            for u in nbrs[v]:
-                if (comp >> u) & 1:
-                    mask |= 1 << index[u]
-                    lst.append(index[u])
+            a = adj[v] & comp
+            while a:
+                b = a & -a
+                mask |= 1 << index[BL(b) - 1]
+                a ^= b
             local_adj.append(mask)
-            local_nbrs.append(lst)
-        parts.append((local_adj, local_nbrs))
+        parts.append(local_adj)
     return parts
 
 
 def greedy_clique(adj, degree):
     """Best clique from two cheap bitset sweeps."""
     n = len(adj)
-    order = sorted(range(n), key=lambda v: -degree[v])
+    order = sorted(range(n), key=degree.__getitem__, reverse=True)
     cmask = 0
     clique = []
     for v in order:
@@ -100,7 +101,7 @@ def greedy_clique(adj, degree):
         c = cands
         while c:
             b = c & -c
-            u = b.bit_length() - 1
+            u = BL(b) - 1
             d = (adj[u] & cands).bit_count()
             if d > bd:
                 bd, bv = d, u
@@ -112,14 +113,15 @@ def greedy_clique(adj, degree):
     return best
 
 
-def max_clique(adj, degree, node_cap=1500):
+def max_clique(adj, degree, seed_clique, node_cap=1500):
     """Exact maximum clique (Tomita colour-bound search), node-capped.
 
+    Seeded with the greedy clique so the bound prunes from the start.
     Returns the best clique found; exact unless the cap is hit, in
     which case the clique is still a valid lower bound.
     """
     n = len(adj)
-    order = sorted(range(n), key=lambda v: -degree[v])
+    order = sorted(range(n), key=degree.__getitem__, reverse=True)
     remap = [0] * n
     for i, v in enumerate(order):
         remap[v] = i
@@ -129,10 +131,10 @@ def max_clique(adj, degree, node_cap=1500):
         a = adj[v]
         while a:
             b = a & -a
-            m |= 1 << remap[b.bit_length() - 1]
+            m |= 1 << remap[BL(b) - 1]
             a ^= b
         radj[i] = m
-    best = []
+    best = [remap[v] for v in seed_clique]
     nodes = [0]
 
     def expand(clique, cands):
@@ -148,7 +150,7 @@ def max_clique(adj, degree, node_cap=1500):
             avail = rest
             while avail:
                 b = avail & -avail
-                v = b.bit_length() - 1
+                v = BL(b) - 1
                 order_.append(v)
                 bounds.append(colour)
                 rest ^= b
@@ -170,42 +172,92 @@ def max_clique(adj, degree, node_cap=1500):
     return [order[v] for v in best]
 
 
-def dsatur_ub(nbrs, degree, clique):
-    """DSATUR greedy colouring with the clique precoloured."""
-    n = len(nbrs)
-    colour = [-1] * n
-    forbidden = [0] * n
-    sat = [0] * n
+def dsatur_ub(adj, clique):
+    """Bit-plane DSATUR greedy colouring with the clique precoloured.
+
+    Saturation counters live in six bitplanes over the vertex set;
+    colouring a vertex updates them with a few big-int operations.
+    Picks maximise saturation, tie-broken by dynamic degree.
+    """
+    n = len(adj)
+    full = (1 << n) - 1
+    blocked = []
+    P0 = P1 = P2 = P3 = P4 = P5 = 0
+    unc = full
     used = 0
     for v in clique:
-        colour[v] = used
-        bit = 1 << used
-        for u in nbrs[v]:
-            if not forbidden[u] & bit:
-                forbidden[u] |= bit
-                sat[u] += 1
+        bit = 1 << v
+        unc &= ~bit
+        while len(blocked) <= used:
+            blocked.append(0)
+        newly = adj[v] & ~blocked[used] & unc
+        blocked[used] |= adj[v]
+        carry = newly
+        if carry:
+            P0, carry = P0 ^ carry, P0 & carry
+            if carry:
+                P1, carry = P1 ^ carry, P1 & carry
+                if carry:
+                    P2, carry = P2 ^ carry, P2 & carry
+                    if carry:
+                        P3, carry = P3 ^ carry, P3 & carry
+                        if carry:
+                            P4, carry = P4 ^ carry, P4 & carry
+                            if carry:
+                                P5 ^= carry
         used += 1
-    left = n - used
-    while left:
-        pick, pick_sat, pick_deg = -1, -1, -1
-        for v in range(n):
-            if colour[v] < 0:
-                s = sat[v]
-                if s > pick_sat or (s == pick_sat and degree[v] > pick_deg):
-                    pick_sat, pick_deg, pick = s, degree[v], v
-        fb = forbidden[pick]
+    while unc:
+        pick, pick_key = -1, -1
+        wide = used >= 16
+        t = used
+        while t >= 0:
+            m = full
+            m &= P0 if t & 1 else ~P0
+            m &= P1 if t & 2 else ~P1
+            m &= P2 if t & 4 else ~P2
+            m &= P3 if t & 8 else ~P3
+            if wide:
+                m &= P4 if t & 16 else ~P4
+                m &= P5 if t & 32 else ~P5
+            cand = m & unc
+            if cand:
+                if cand & (cand - 1) == 0:
+                    pick = BL(cand) - 1
+                else:
+                    mm = cand
+                    while mm:
+                        b = mm & -mm
+                        v = BL(b) - 1
+                        key = (adj[v] & unc).bit_count()
+                        if key > pick_key:
+                            pick_key, pick = key, v
+                        mm ^= b
+                break
+            t -= 1
+        bit = 1 << pick
         c = 0
-        while (fb >> c) & 1:
+        while c < len(blocked) and blocked[c] & bit:
             c += 1
-        colour[pick] = c
+        unc &= ~bit
+        while len(blocked) <= c:
+            blocked.append(0)
+        newly = adj[pick] & ~blocked[c] & unc
+        blocked[c] |= adj[pick]
+        carry = newly
+        if carry:
+            P0, carry = P0 ^ carry, P0 & carry
+            if carry:
+                P1, carry = P1 ^ carry, P1 & carry
+                if carry:
+                    P2, carry = P2 ^ carry, P2 & carry
+                    if carry:
+                        P3, carry = P3 ^ carry, P3 & carry
+                        if carry:
+                            P4, carry = P4 ^ carry, P4 & carry
+                            if carry:
+                                P5 ^= carry
         if c == used:
             used += 1
-        bit = 1 << c
-        for u in nbrs[pick]:
-            if not forbidden[u] & bit:
-                forbidden[u] |= bit
-                sat[u] += 1
-        left -= 1
     return used
 
 
@@ -225,7 +277,7 @@ def is_bipartite(adj):
             f = frontier
             while f:
                 b = f & -f
-                nxt |= adj[b.bit_length() - 1]
+                nxt |= adj[BL(b) - 1]
                 f ^= b
             if nxt & side[parity]:
                 return False
@@ -253,7 +305,7 @@ def complement_structure(adj):
             f = frontier
             while f:
                 b = f & -f
-                nxt |= comp_adj[b.bit_length() - 1]
+                nxt |= comp_adj[BL(b) - 1]
                 f ^= b
             frontier = nxt & unseen & ~comp
             comp |= frontier
@@ -265,7 +317,7 @@ def complement_structure(adj):
             c = comp
             while c:
                 b = c & -c
-                v = b.bit_length() - 1
+                v = BL(b) - 1
                 if comp_adj[v] & comp != comp ^ b:
                     multipartite = False
                     break
@@ -281,7 +333,7 @@ def complement_structure(adj):
         edge_ends = 0
         while c:
             b = c & -c
-            v = b.bit_length() - 1
+            v = BL(b) - 1
             d = (comp_adj[v] & comp).bit_count()
             if d > 2:
                 return None
@@ -291,294 +343,288 @@ def complement_structure(adj):
     return total
 
 
-def peel(adj, nbrs, degree, lower, clique):
+def peel(adj, degree, lower, clique):
     """Drop vertices of degree < lower (clique members protected)."""
     n = len(adj)
-    protected = 0
+    protected = [False] * n
     for v in clique:
-        protected |= 1 << v
-    alive = (1 << n) - 1
-    changed = True
-    while changed:
-        changed = False
-        rest = alive & ~protected
-        while rest:
-            b = rest & -rest
-            v = b.bit_length() - 1
-            if (adj[v] & alive).bit_count() < lower:
-                alive ^= b
-                changed = True
-            rest ^= b
-    if alive == (1 << n) - 1:
-        return adj, nbrs, degree, clique
-    verts = []
-    c = alive
-    while c:
-        b = c & -c
-        verts.append(b.bit_length() - 1)
-        c ^= b
-    index = {v: i for i, v in enumerate(verts)}
+        protected[v] = True
+    deg = degree[:]
+    alive = [True] * n
+    queue = [v for v in range(n) if not protected[v] and deg[v] < lower]
+    while queue:
+        v = queue.pop()
+        if not alive[v]:
+            continue
+        alive[v] = False
+        a = adj[v]
+        while a:
+            b = a & -a
+            u = BL(b) - 1
+            if alive[u]:
+                deg[u] -= 1
+                if not protected[u] and deg[u] < lower:
+                    queue.append(u)
+            a ^= b
+    if all(alive):
+        return adj, degree, clique
+    verts = [v for v in range(n) if alive[v]]
+    index = [-1] * n
+    for i, v in enumerate(verts):
+        index[v] = i
+    alive_mask = 0
+    for v in verts:
+        alive_mask |= 1 << v
     new_adj = []
-    new_nbrs = []
     for v in verts:
         mask = 0
-        lst = []
-        for u in nbrs[v]:
-            if (alive >> u) & 1:
-                mask |= 1 << index[u]
-                lst.append(index[u])
+        a = adj[v] & alive_mask
+        while a:
+            b = a & -a
+            mask |= 1 << index[BL(b) - 1]
+            a ^= b
         new_adj.append(mask)
-        new_nbrs.append(lst)
     new_degree = [a.bit_count() for a in new_adj]
     new_clique = [index[v] for v in clique]
-    return new_adj, new_nbrs, new_degree, new_clique
+    return new_adj, new_degree, new_clique
 
 
-def dsatur_bb(adj, nbrs, degree, clique, upper):
-    """Exact chromatic number by DSATUR branch and bound."""
-    n = len(adj)
-    colour = [-1] * n
-    forbidden = [0] * n
-    sat = [0] * n
-    best = [upper]
+def decision(adj, clique, k):
+    """Is the graph k-colourable? Clique precoloured 0..len(clique)-1.
 
-    used = 0
-    uncoloured = []
-    seeded = [False] * n
-    for v in clique:
-        seeded[v] = True
-    for v in clique:
-        colour[v] = used
-        bit = 1 << used
-        for u in nbrs[v]:
-            if colour[u] < 0 and not forbidden[u] & bit:
-                forbidden[u] |= bit
-                sat[u] += 1
-        used += 1
-    for v in range(n):
-        if not seeded[v]:
-            uncoloured.append(v)
-
-    def search(used, left):
-        if used >= best[0]:
-            return
-        if left == 0:
-            best[0] = used
-            return
-        pick_i, pick_sat, pick_deg = -1, -1, -1
-        for i in range(left):
-            v = uncoloured[i]
-            s = sat[v]
-            if s == used:
-                pick_i, pick_sat = i, s
-                break
-            if s > pick_sat or (s == pick_sat and degree[v] > pick_deg):
-                pick_sat, pick_deg, pick_i = s, degree[v], i
-        if pick_sat >= used and used + 1 >= best[0]:
-            return
-        pick = uncoloured[pick_i]
-        last = left - 1
-        uncoloured[pick_i], uncoloured[last] = uncoloured[last], uncoloured[pick_i]
-        fb = forbidden[pick]
-        nbr = nbrs[pick]
-        allowed = ((1 << used) - 1) & ~fb
-        while allowed:
-            b = allowed & -allowed
-            c = b.bit_length() - 1
-            colour[pick] = c
-            changed = 0
-            for u in nbr:
-                if colour[u] < 0 and not forbidden[u] & b:
-                    forbidden[u] |= b
-                    sat[u] += 1
-                    changed |= 1 << u
-            search(used, left - 1)
-            while changed:
-                bit = changed & -changed
-                u = bit.bit_length() - 1
-                forbidden[u] &= ~b
-                sat[u] -= 1
-                changed ^= bit
-            colour[pick] = -1
-            if used >= best[0]:
-                break
-            allowed ^= b
-        else:
-            if used + 1 < best[0]:
-                bit = 1 << used
-                colour[pick] = used
-                changed = 0
-                for u in nbr:
-                    if colour[u] < 0 and not forbidden[u] & bit:
-                        forbidden[u] |= bit
-                        sat[u] += 1
-                        changed |= 1 << u
-                search(used + 1, left - 1)
-                while changed:
-                    b2 = changed & -changed
-                    u = b2.bit_length() - 1
-                    forbidden[u] &= ~bit
-                    sat[u] -= 1
-                    changed ^= b2
-                colour[pick] = -1
-        uncoloured[pick_i], uncoloured[last] = uncoloured[last], uncoloured[pick_i]
-
-    search(used, len(uncoloured))
-    return best[0]
-
-
-def clique_lb_mask(adj, mask):
-    verts = []
-    m = mask
-    while m:
-        b = m & -m
-        verts.append(b.bit_length() - 1)
-        m ^= b
-    verts.sort(key=lambda v: -(adj[v] & mask).bit_count())
-    cmask, size = 0, 0
-    for v in verts:
-        if adj[v] & cmask == cmask:
-            cmask |= 1 << v
-            size += 1
-    return size
-
-
-def mis_bb(adj, upper):
-    """Exact chromatic number by colour-class branching.
-
-    Each branch fixes one colour class to a maximal independent set
-    containing the highest-degree remaining vertex; a greedy clique
-    bound on the remainder prunes.
+    Bit-parallel state: per-colour blocked masks plus saturation
+    bitplanes. Batch-forced propagation assigns every vertex with a
+    single remaining colour at once; branching picks a maximum-
+    saturation vertex (dynamic-degree tie-break), tries colours in
+    least-blocking order, and copies the small state instead of
+    undoing. Failed states are memoised up to colour permutation.
     """
     n = len(adj)
-    best = [upper]
+    full = (1 << n) - 1
+    if k < len(clique):
+        return False
+    memo = set()
+    wide = k >= 16
 
-    def maximal_sets(mask, v):
-        results = []
-
-        def expand(chosen, cands, excluded):
-            if not cands and not excluded:
-                results.append(chosen)
-                return
-            pivot, pscore = -1, -1
-            e = cands | excluded
-            while e:
-                b = e & -e
-                u = b.bit_length() - 1
-                s = (adj[u] & cands).bit_count()
-                if s > pscore:
-                    pscore, pivot = s, u
-                e ^= b
-            todo = cands & ~adj[pivot] if pivot >= 0 else cands
-            while todo:
-                b = todo & -todo
-                u = b.bit_length() - 1
-                expand(chosen | b, cands & ~adj[u] & ~b, excluded & ~adj[u])
-                cands &= ~b
-                excluded |= b
-                todo &= ~b
-
-        expand(1 << v, mask & ~adj[v] & ~(1 << v), 0)
-        return results
-
-    def rec(mask, used):
-        if used >= best[0]:
-            return
-        if not mask:
-            best[0] = used
-            return
-        if used + clique_lb_mask(adj, mask) >= best[0]:
-            return
-        v, vd = -1, -1
-        m = mask
-        while m:
-            b = m & -m
-            u = b.bit_length() - 1
-            d = (adj[u] & mask).bit_count()
-            if d > vd:
-                vd, v = d, u
-            m ^= b
-        for iset in maximal_sets(mask, v):
-            rec(mask & ~iset, used + 1)
-            if used + 1 >= best[0]:
-                return
-
-    rec((1 << n) - 1, 0)
-    return best[0]
-
-
-def has_triangle(adj):
-    n = len(adj)
-    for v in range(n):
-        higher = adj[v] & ~((1 << (v + 1)) - 1)
-        h = higher
-        while h:
-            b = h & -h
-            if adj[b.bit_length() - 1] & higher:
+    def search(blocked, classmask, P0, P1, P2, P3, P4, P5, unc, adj=adj):
+        while True:
+            if not unc:
                 return True
-            h ^= b
-    return False
+            m = full
+            m &= P0 if k & 1 else ~P0
+            m &= P1 if k & 2 else ~P1
+            m &= P2 if k & 4 else ~P2
+            m &= P3 if k & 8 else ~P3
+            if wide:
+                m &= P4 if k & 16 else ~P4
+                m &= P5 if k & 32 else ~P5
+            if m & unc:
+                return False
+            t = k - 1
+            m = full
+            m &= P0 if t & 1 else ~P0
+            m &= P1 if t & 2 else ~P1
+            m &= P2 if t & 4 else ~P2
+            m &= P3 if t & 8 else ~P3
+            if wide:
+                m &= P4 if t & 16 else ~P4
+                m &= P5 if t & 32 else ~P5
+            forced = m & unc
+            if not forced:
+                break
+            groups = {}
+            mm = forced
+            while mm:
+                b = mm & -mm
+                v = BL(b) - 1
+                c = 0
+                while blocked[c] & b:
+                    c += 1
+                prev = groups.get(c, 0)
+                if prev & adj[v]:
+                    return False
+                groups[c] = prev | b
+                mm ^= b
+            for c, vmask in groups.items():
+                unc &= ~vmask
+                classmask[c] |= vmask
+                union = 0
+                mm = vmask
+                while mm:
+                    b = mm & -mm
+                    union |= adj[BL(b) - 1]
+                    mm ^= b
+                newly = union & ~blocked[c] & unc
+                blocked[c] |= union
+                carry = newly
+                if carry:
+                    P0, carry = P0 ^ carry, P0 & carry
+                    if carry:
+                        P1, carry = P1 ^ carry, P1 & carry
+                        if carry:
+                            P2, carry = P2 ^ carry, P2 & carry
+                            if carry:
+                                P3, carry = P3 ^ carry, P3 & carry
+                                if carry:
+                                    P4, carry = P4 ^ carry, P4 & carry
+                                    if carry:
+                                        P5 ^= carry
+        key = (unc, tuple(sorted(blocked)))
+        if key in memo:
+            return False
+        pick, pick_key = -1, -1
+        t = k - 2
+        while t >= 0:
+            m = full
+            m &= P0 if t & 1 else ~P0
+            m &= P1 if t & 2 else ~P1
+            m &= P2 if t & 4 else ~P2
+            m &= P3 if t & 8 else ~P3
+            if wide:
+                m &= P4 if t & 16 else ~P4
+                m &= P5 if t & 32 else ~P5
+            cand = m & unc
+            if cand:
+                if cand & (cand - 1) == 0:
+                    pick = BL(cand) - 1
+                else:
+                    mm = cand
+                    while mm:
+                        b = mm & -mm
+                        v = BL(b) - 1
+                        key2 = (adj[v] & unc).bit_count()
+                        if key2 > pick_key:
+                            pick_key, pick = key2, v
+                        mm ^= b
+                break
+            t -= 1
+        bit = 1 << pick
+        ap = adj[pick]
+        cands = [c for c in range(k) if not blocked[c] & bit]
+        if len(cands) > 1:
+            cands.sort(key=lambda c: (ap & ~blocked[c] & unc).bit_count())
+        tried_unused = False
+        for c in cands:
+            if not classmask[c]:
+                if tried_unused:
+                    continue
+                tried_unused = True
+            b2 = blocked[:]
+            cm2 = classmask[:]
+            unc2 = unc & ~bit
+            cm2[c] |= bit
+            newly = ap & ~b2[c] & unc2
+            b2[c] |= ap
+            q0, q1, q2, q3, q4, q5 = P0, P1, P2, P3, P4, P5
+            carry = newly
+            if carry:
+                q0, carry = q0 ^ carry, q0 & carry
+                if carry:
+                    q1, carry = q1 ^ carry, q1 & carry
+                    if carry:
+                        q2, carry = q2 ^ carry, q2 & carry
+                        if carry:
+                            q3, carry = q3 ^ carry, q3 & carry
+                            if carry:
+                                q4, carry = q4 ^ carry, q4 & carry
+                                if carry:
+                                    q5 ^= carry
+            if search(b2, cm2, q0, q1, q2, q3, q4, q5, unc2):
+                return True
+        memo.add(key)
+        return False
+
+    blocked = [0] * k
+    classmask = [0] * k
+    P0 = P1 = P2 = P3 = P4 = P5 = 0
+    unc = full
+    for c, v in enumerate(clique):
+        bit = 1 << v
+        unc &= ~bit
+        classmask[c] |= bit
+        newly = adj[v] & ~blocked[c] & unc
+        blocked[c] |= adj[v]
+        carry = newly
+        if carry:
+            P0, carry = P0 ^ carry, P0 & carry
+            if carry:
+                P1, carry = P1 ^ carry, P1 & carry
+                if carry:
+                    P2, carry = P2 ^ carry, P2 & carry
+                    if carry:
+                        P3, carry = P3 ^ carry, P3 & carry
+                        if carry:
+                            P4, carry = P4 ^ carry, P4 & carry
+                            if carry:
+                                P5 ^= carry
+    return search(blocked, classmask, P0, P1, P2, P3, P4, P5, unc)
 
 
-def component_exact(adj, nbrs, degree, lower, upper, clique):
+def component_exact(adj, degree, deg_sum, lower, upper, clique):
     if upper == 3:
         return 2 if is_bipartite(adj) else 3
-    if upper - lower >= 2:
+    lo, up, cq = lower, upper, clique
+    if up - lo >= 2:
+        other = dsatur_ub(adj, ())
+        if other < up:
+            up = other
+            if lo == up:
+                return up
+    if up - lo >= 2:
         n0 = len(adj)
-        if sum(degree) >= 0.3 * n0 * (n0 - 1):
-            exact_clique = max_clique(adj, degree)
-            if len(exact_clique) > lower:
-                lower = len(exact_clique)
-                clique = exact_clique
-                if lower == upper:
-                    return upper
-        other = dsatur_ub(nbrs, degree, ())
-        if other < upper:
-            upper = other
-            if lower == upper:
-                return upper
-    adj, nbrs, degree, clique = peel(adj, nbrs, degree, lower, clique)
-    n = len(adj)
-    density = sum(degree) / (n * (n - 1)) if n > 1 else 1.0
-    # Colour-class branching wins on sparse graphs with triangles;
-    # triangle-free graphs have too many maximal independent sets.
-    if density < 0.35 and has_triangle(adj):
-        return mis_bb(adj, upper)
-    return dsatur_bb(adj, nbrs, degree, clique, upper)
+        if deg_sum >= 0.3 * n0 * (n0 - 1):
+            ec = max_clique(adj, degree, cq)
+            if len(ec) > lo:
+                lo, cq = len(ec), ec
+                if lo == up:
+                    return up
+                other = dsatur_ub(adj, cq)
+                if other < up:
+                    up = other
+                    if lo == up:
+                        return up
+    adj, degree, cq = peel(adj, degree, lo, cq)
+    while up > lo:
+        if decision(adj, cq, up - 1):
+            up -= 1
+        else:
+            break
+    return up
 
 
-def solve_graph(n, adj, nbrs, cache):
+def solve_graph(n, adj, cache):
     key = (n, tuple(adj))
     hit = cache.get(key)
     if hit is not None:
         return hit
     parts = []
-    for local_adj, local_nbrs in components(n, adj, nbrs):
+    for local_adj in components(n, adj):
         ln = len(local_adj)
         if ln == 1:
-            parts.append((1, 1, None, local_adj, local_nbrs, None))
+            parts.append((1, 1, None, local_adj, None, 0))
             continue
         degree = [a.bit_count() for a in local_adj]
+        deg_sum = sum(degree)
         if min(degree) == ln - 1:
-            parts.append((ln, ln, None, local_adj, local_nbrs, degree))
+            parts.append((ln, ln, None, local_adj, degree, deg_sum))
             continue
         clique = greedy_clique(local_adj, degree)
         lower = len(clique)
-        upper = dsatur_ub(local_nbrs, degree, clique)
-        if upper > lower:
+        upper = dsatur_ub(local_adj, clique)
+        if upper > lower and deg_sum >= 0.4 * ln * (ln - 1):
             structured = complement_structure(local_adj)
             if structured is not None:
                 lower = upper = structured
-        parts.append((lower, upper, clique, local_adj, local_nbrs, degree))
+        parts.append((lower, upper, clique, local_adj, degree, deg_sum))
     parts.sort(key=lambda p: -p[1])
     answer = 1
-    for lower, upper, clique, local_adj, local_nbrs, degree in parts:
+    for lower, upper, clique, local_adj, degree, deg_sum in parts:
         if upper <= answer:
             continue
         if lower == upper:
             answer = upper
         else:
-            exact = component_exact(local_adj, local_nbrs, degree,
+            exact = component_exact(local_adj, degree, deg_sum,
                                     lower, upper, clique)
             if exact > answer:
                 answer = exact
@@ -589,8 +635,8 @@ def solve_graph(n, adj, nbrs, cache):
 def solve(data):
     cache = {}
     out = []
-    for n, adj, nbrs in parse_graphs(data):
-        out.append(str(solve_graph(n, adj, nbrs, cache)))
+    for n, adj in parse_graphs(data):
+        out.append(str(solve_graph(n, adj, cache)))
     return "\n".join(out) + ("\n" if out else "")
 
 
