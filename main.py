@@ -30,10 +30,11 @@ def parse_graphs(data):
         apps = [x.append for x in nbrs]
         end = pos + 2 * m
         for u, v in zip(vals[pos:end:2], vals[pos + 1:end:2]):
-            adj[u] |= 1 << v
-            adj[v] |= 1 << u
-            apps[u](v)
-            apps[v](u)
+            if not (adj[u] >> v) & 1:
+                adj[u] |= 1 << v
+                adj[v] |= 1 << u
+                apps[u](v)
+                apps[v](u)
         pos = end
         yield n, adj, nbrs
 
