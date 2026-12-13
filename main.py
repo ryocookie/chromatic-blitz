@@ -4,45 +4,49 @@ Reads the single case file in /input (falling back to stdin for local
 runs) and writes one chromatic number per graph to /output/<id>.out.
 
 Method, per connected component:
+  * bipartite components answer 2 at once,
   * a greedy-colouring maximum-clique search gives a lower bound,
   * DSATUR greedy colourings give an upper bound,
   * when the bounds differ, a DSATUR branch-and-bound seeded with the
     maximum clique proves the exact optimum.
 Components whose upper bound cannot beat the best component so far are
 not solved exactly, since only the maximum over components is needed.
+Hot loops keep everything in locals and use bit tricks instead of
+dictionaries, since CPU time net of the interpreter start is scored.
 """
 
 import os
 import sys
 
-_BIT_INDEX = {1 << i: i for i in range(64)}
-
 
 def parse_graphs(data):
     """Yield (n, adjacency bitmask list) for each graph in the batch."""
-    it = iter(map(int, data.split()))
-    try:
-        t = next(it)
-    except StopIteration:
+    nums = data.split()
+    if not nums:
         return
-    for _ in range(t):
-        try:
-            n = next(it)
-            m = next(it)
-        except StopIteration:
+    vals = list(map(int, nums))
+    pos = 1
+    total = len(vals)
+    for _ in range(vals[0]):
+        if pos + 1 >= total:
             return
+        n = vals[pos]
+        m = vals[pos + 1]
+        pos += 2
         adj = [0] * n
         for _ in range(m):
-            u = next(it)
-            v = next(it)
+            u = vals[pos]
+            v = vals[pos + 1]
+            pos += 2
             adj[u] |= 1 << v
             adj[v] |= 1 << u
         yield n, adj
 
 
 def components(n, adj):
-    """Split into connected components as (vertex list, local adjacency)."""
-    unseen = (1 << n) - 1
+    """Split into connected components as local adjacency lists."""
+    full = (1 << n) - 1
+    unseen = full
     parts = []
     while unseen:
         seed = unseen & -unseen
@@ -53,18 +57,18 @@ def components(n, adj):
             f = frontier
             while f:
                 b = f & -f
-                nxt |= adj[_BIT_INDEX[b]]
+                nxt |= adj[b.bit_length() - 1]
                 f ^= b
             frontier = nxt & unseen & ~comp
             comp |= frontier
         unseen &= ~comp
-        if comp == (1 << n) - 1:
+        if comp == full:
             return [adj]
         verts = []
         c = comp
         while c:
             b = c & -c
-            verts.append(_BIT_INDEX[b])
+            verts.append(b.bit_length() - 1)
             c ^= b
         index = {v: i for i, v in enumerate(verts)}
         local = []
@@ -73,7 +77,7 @@ def components(n, adj):
             nb = adj[v] & comp
             while nb:
                 b = nb & -nb
-                mask |= 1 << index[_BIT_INDEX[b]]
+                mask |= 1 << index[b.bit_length() - 1]
                 nb ^= b
             local.append(mask)
         parts.append(local)
@@ -81,15 +85,13 @@ def components(n, adj):
 
 
 def max_clique(adj):
-    """Exact maximum clique size and one clique, Tomita-style search.
-
-    Vertices are held as bit masks; candidates are greedily coloured to
-    bound how far the current clique can still grow.
-    """
+    """Exact maximum clique, Tomita-style with greedy colour bounds."""
     n = len(adj)
     best = []
 
-    def colour_sort(cands):
+    def expand(clique, cands):
+        # Greedy colouring of the candidates: order[i] got colour
+        # bounds[i], so no clique inside order[:i+1] beats bounds[i].
         order = []
         bounds = []
         rest = cands
@@ -104,10 +106,6 @@ def max_clique(adj):
                 bounds.append(colour)
                 rest ^= b
                 avail &= ~adj[v] & ~b
-        return order, bounds
-
-    def expand(clique, cands):
-        order, bounds = colour_sort(cands)
         for i in range(len(order) - 1, -1, -1):
             if len(clique) + bounds[i] <= len(best):
                 return
@@ -125,46 +123,12 @@ def max_clique(adj):
     return best
 
 
-def dsatur_greedy(adj):
-    """Colour greedily, always taking the most saturated vertex next."""
-    n = len(adj)
-    colour = [-1] * n
-    forbidden = [0] * n
-    sat = [0] * n
-    degree = [a.bit_count() for a in adj]
-    left = n
-    used = 0
-    while left:
-        pick = -1
-        pick_key = (-1, -1)
-        for v in range(n):
-            if colour[v] < 0:
-                key = (sat[v], degree[v])
-                if key > pick_key:
-                    pick_key = key
-                    pick = v
-        c = 0
-        fb = forbidden[pick]
-        while (fb >> c) & 1:
-            c += 1
-        colour[pick] = c
-        if c == used:
-            used += 1
-        bit = 1 << c
-        nb = adj[pick]
-        while nb:
-            b = nb & -nb
-            u = _BIT_INDEX[b]
-            if not forbidden[u] & bit:
-                forbidden[u] |= bit
-                sat[u] += 1
-            nb ^= b
-        left -= 1
-    return used
+def dsatur_greedy(adj, clique=()):
+    """DSATUR greedy colouring, optionally with a precoloured clique.
 
-
-def seeded_greedy(adj, clique):
-    """DSATUR greedy with the clique precoloured, one colour each."""
+    Vertices are picked by saturation, then degree.  Returns the
+    number of colours used.
+    """
     n = len(adj)
     colour = [-1] * n
     forbidden = [0] * n
@@ -177,7 +141,7 @@ def seeded_greedy(adj, clique):
         nb = adj[v]
         while nb:
             b = nb & -nb
-            u = _BIT_INDEX[b]
+            u = b.bit_length() - 1
             if not forbidden[u] & bit:
                 forbidden[u] |= bit
                 sat[u] += 1
@@ -186,15 +150,17 @@ def seeded_greedy(adj, clique):
     left = n - used
     while left:
         pick = -1
-        pick_key = (-1, -1)
+        pick_sat = -1
+        pick_deg = -1
         for v in range(n):
             if colour[v] < 0:
-                key = (sat[v], degree[v])
-                if key > pick_key:
-                    pick_key = key
+                s = sat[v]
+                if s > pick_sat or (s == pick_sat and degree[v] > pick_deg):
+                    pick_sat = s
+                    pick_deg = degree[v]
                     pick = v
-        c = 0
         fb = forbidden[pick]
+        c = 0
         while (fb >> c) & 1:
             c += 1
         colour[pick] = c
@@ -204,7 +170,7 @@ def seeded_greedy(adj, clique):
         nb = adj[pick]
         while nb:
             b = nb & -nb
-            u = _BIT_INDEX[b]
+            u = b.bit_length() - 1
             if not forbidden[u] & bit:
                 forbidden[u] |= bit
                 sat[u] += 1
@@ -216,12 +182,12 @@ def seeded_greedy(adj, clique):
 def is_bipartite(adj):
     """Two-colouring test by bitset breadth-first search."""
     n = len(adj)
-    side_mask = [0, 0]
+    side = [0, 0]
     seen = 0
     for start in range(n):
         if (seen >> start) & 1:
             continue
-        side_mask[0] |= 1 << start
+        side[0] |= 1 << start
         seen |= 1 << start
         frontier = 1 << start
         parity = 0
@@ -232,10 +198,10 @@ def is_bipartite(adj):
                 b = f & -f
                 nxt |= adj[b.bit_length() - 1]
                 f ^= b
-            if nxt & side_mask[parity]:
+            if nxt & side[parity]:
                 return False
             nxt &= ~seen
-            side_mask[parity ^ 1] |= nxt
+            side[parity ^ 1] |= nxt
             seen |= nxt
             frontier = nxt
             parity ^= 1
@@ -246,16 +212,16 @@ def dsatur_branch_and_bound(adj, clique, upper):
     """Exact chromatic number: DSATUR search seeded with a max clique.
 
     The clique vertices take colours 0..w-1 up front, which removes
-    colour symmetry.  At each step the uncoloured vertex touching the
-    most distinct colours (ties broken by degree into the uncoloured
-    set) is branched on; a new colour is opened only while it can
-    still beat the incumbent.
+    colour symmetry.  Each step branches on the uncoloured vertex
+    touching the most distinct colours (ties: degree into the
+    uncoloured set); a new colour opens only while it can still
+    beat the incumbent.
     """
     n = len(adj)
     colour = [-1] * n
     forbidden = [0] * n
     sat = [0] * n
-    best = [upper]
+    best = upper
 
     def assign(v, c):
         colour[v] = c
@@ -264,7 +230,7 @@ def dsatur_branch_and_bound(adj, clique, upper):
         nb = adj[v]
         while nb:
             b = nb & -nb
-            u = _BIT_INDEX[b]
+            u = b.bit_length() - 1
             if not forbidden[u] & bit:
                 forbidden[u] |= bit
                 sat[u] += 1
@@ -274,11 +240,11 @@ def dsatur_branch_and_bound(adj, clique, upper):
 
     def unassign(v, c, changed):
         colour[v] = -1
-        bit = ~(1 << c)
+        clear = ~(1 << c)
         while changed:
             b = changed & -changed
-            u = _BIT_INDEX[b]
-            forbidden[u] &= bit
+            u = b.bit_length() - 1
+            forbidden[u] &= clear
             sat[u] -= 1
             changed ^= b
 
@@ -288,13 +254,14 @@ def dsatur_branch_and_bound(adj, clique, upper):
         assign(v, used)
         seeded |= 1 << v
         used += 1
-    uncoloured = ((1 << n) - 1) & ~seeded
+    start_uncoloured = ((1 << n) - 1) & ~seeded
 
     def search(used, uncoloured):
-        if used >= best[0]:
+        nonlocal best
+        if used >= best:
             return
         if not uncoloured:
-            best[0] = used
+            best = used
             return
         pick = -1
         pick_sat = -1
@@ -302,7 +269,7 @@ def dsatur_branch_and_bound(adj, clique, upper):
         rest = uncoloured
         while rest:
             b = rest & -rest
-            v = _BIT_INDEX[b]
+            v = b.bit_length() - 1
             s = sat[v]
             if s > pick_sat:
                 pick_sat = s
@@ -321,15 +288,15 @@ def dsatur_branch_and_bound(adj, clique, upper):
                 changed = assign(pick, c)
                 search(used, rest)
                 unassign(pick, c, changed)
-                if used >= best[0]:
+                if used >= best:
                     return
-        if used + 1 < best[0]:
+        if used + 1 < best:
             changed = assign(pick, used)
             search(used + 1, rest)
             unassign(pick, used, changed)
 
-    search(used, uncoloured)
-    return best[0]
+    search(used, start_uncoloured)
+    return best
 
 
 def component_bounds(adj):
@@ -341,7 +308,7 @@ def component_bounds(adj):
         return 2, 2, None
     clique = max_clique(adj)
     lower = len(clique)
-    upper = seeded_greedy(adj, clique)
+    upper = dsatur_greedy(adj, clique)
     if upper > lower:
         other = dsatur_greedy(adj)
         if other < upper:
