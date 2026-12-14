@@ -1,4 +1,4 @@
-"""Chromatic Blitz solver v11: exact chromatic numbers for a batch of graphs.
+"""Chromatic Blitz solver v12: exact chromatic numbers for a batch of graphs.
 
 Per connected component, cheapest decisive test first: complete and
 complement-structure recognition, a greedy-clique lower bound and
@@ -101,6 +101,40 @@ def greedy_clique(adj, degree, order, starts=1):
             clique.append(v)
             cmask |= 1 << v
     best = clique
+    bl = BL
+    for start in order[:starts]:
+        clique = [start]
+        cands = adj[start]
+        while cands:
+            if len(clique) + cands.bit_count() <= len(best):
+                break
+            bv, bd = -1, -1
+            c = cands
+            while c:
+                b = c & -c
+                u = bl(b) - 1
+                d = (adj[u] & cands).bit_count()
+                if d > bd:
+                    bd, bv = d, u
+                c ^= b
+            clique.append(bv)
+            cands &= adj[bv]
+        if len(clique) > len(best):
+            best = clique
+    return best
+
+
+def greedy_clique_static(adj, order):
+    cmask = 0
+    clique = []
+    for v in order:
+        if adj[v] & cmask == cmask:
+            clique.append(v)
+            cmask |= 1 << v
+    return clique
+
+
+def greedy_clique_grow(adj, order, best, starts=1):
     bl = BL
     for start in order[:starts]:
         clique = [start]
@@ -608,21 +642,21 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
     """
     n = len(adj)
     full = (1 << n) - 1
-    best = [upper]
+    best = upper
     nodes = 0
     bl = BL
 
-    def search(blocked, classmask, P0, P1, P2, P3, P4, P5, unc, used):
-        nonlocal nodes
+    def search(blocked, P0, P1, P2, P3, P4, P5, unc, used, adj=adj, degree=degree, bl=bl):
+        nonlocal nodes, best
         nodes += 1
         if nodes > node_cap:
             raise _NodeCap
         while True:
             if not unc:
-                if used < best[0]:
-                    best[0] = used
+                if used < best:
+                    best = used
                 return
-            if used >= best[0]:
+            if used >= best:
                 return
             cand = unc
             sat = 0
@@ -667,24 +701,20 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
             else:
                 cand &= ~P0
             if sat == used:
-                if used + 1 >= best[0]:
+                if used + 1 >= best:
                     return
                 mm = cand
                 seen = 0
+                union = 0
                 while mm:
                     b = mm & -mm
-                    if seen & adj[bl(b) - 1]:
+                    av = adj[bl(b) - 1]
+                    if seen & av:
                         return
                     seen |= b
+                    union |= av
                     mm ^= b
                 unc &= ~cand
-                classmask.append(cand)
-                union = 0
-                mm = cand
-                while mm:
-                    b = mm & -mm
-                    union |= adj[bl(b) - 1]
-                    mm ^= b
                 newly = union & unc
                 blocked.append(union)
                 carry = newly
@@ -702,13 +732,12 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
                                         P5 ^= carry
                 used += 1
                 continue
-            if sat == used - 1 and used + 1 >= best[0]:
+            if sat == used - 1 and used + 1 >= best:
                 for c in range(used):
                     vmask = cand & ~blocked[c]
                     if not vmask:
                         continue
                     unc &= ~vmask
-                    classmask[c] |= vmask
                     union = 0
                     seen = 0
                     mm = vmask
@@ -751,22 +780,19 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
                 mm ^= b
         bit = 1 << pick
         ap = adj[pick]
+        unc2 = unc & ~bit
         for c in range(used + 1):
             if c < used:
                 if blocked[c] & bit:
                     continue
                 b2 = blocked[:]
-                cm2 = classmask[:]
-                cm2[c] |= bit
-                newly = ap & ~b2[c] & (unc & ~bit)
+                newly = ap & ~b2[c] & unc2
                 b2[c] |= ap
-            elif used + 1 >= best[0]:
+            elif used + 1 >= best:
                 break
             else:
                 b2 = blocked + [ap]
-                cm2 = classmask + [bit]
-                newly = ap & (unc & ~bit)
-            unc2 = unc & ~bit
+                newly = ap & unc2
             q0, q1, q2, q3, q4, q5 = P0, P1, P2, P3, P4, P5
             carry = newly
             if carry:
@@ -781,20 +807,18 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
                                 q4, carry = q4 ^ carry, q4 & carry
                                 if carry:
                                     q5 ^= carry
-            search(b2, cm2, q0, q1, q2, q3, q4, q5, unc2,
+            search(b2, q0, q1, q2, q3, q4, q5, unc2,
                    used + (1 if c == used else 0))
-            if best[0] == lower:
+            if best == lower:
                 return
 
     blocked = []
-    classmask = []
     P0 = P1 = P2 = P3 = P4 = P5 = 0
     unc = full
     used = 0
     for v in clique:
         bit = 1 << v
         unc &= ~bit
-        classmask.append(bit)
         newly = adj[v] & unc
         blocked.append(adj[v])
         carry = newly
@@ -812,16 +836,26 @@ def bb_exact(adj, clique, lower, upper, degree, node_cap=30000):
                                 P5 ^= carry
         used += 1
     try:
-        search(blocked, classmask, P0, P1, P2, P3, P4, P5, unc, used)
+        search(blocked, P0, P1, P2, P3, P4, P5, unc, used)
     except _NodeCap:
         return None
-    return best[0]
+    return best
 
 
 def component_exact(adj, degree, order, deg_sum, lower, upper, clique):
     if upper == 3:
         return 2 if is_bipartite(adj) else 3
     lo, up, cq = lower, upper, clique
+    grown = greedy_clique_grow(adj, order, cq, starts=1)
+    if len(grown) > lo:
+        lo, cq = len(grown), grown
+        if lo == up:
+            return up
+        other = wp_ub(adj, order, cq)
+        if other < up:
+            up = other
+            if lo == up:
+                return up
     adj, degree, cq = peel(adj, degree, lo, cq)
     exact = bb_exact(adj, cq, lo, up, degree, node_cap=400)
     if exact is not None:
@@ -879,14 +913,11 @@ def solve_graph(n, adj, cache):
             parts.append((ln, ln, None, local_adj, degree, None, deg_sum))
             continue
         order = sorted(range(ln), key=degree.__getitem__, reverse=True)
-        clique = greedy_clique(local_adj, degree, order)
+        clique = greedy_clique_static(local_adj, order)
         lower = len(clique)
         upper = wp_ub(local_adj, order, clique)
-        if upper > lower:
-            other = wp_ub(local_adj, order, ())
-            if other < upper:
-                upper = other
-        if upper > lower and deg_sum >= 0.4 * ln * (ln - 1):
+
+        if upper > lower and min(degree) >= ln - 3:
             structured = complement_structure(local_adj)
             if structured is not None:
                 lower = upper = structured
